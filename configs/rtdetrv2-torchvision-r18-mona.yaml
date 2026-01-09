@@ -1,0 +1,72 @@
+# Ultralytics AGPL-3.0 License - https://ultralytics.com/license
+
+# RT-DETRv2 with TorchVision ResNet18 (ImageNet Pretrained) + Mona Adapter
+#
+# This model uses torchvision's pretrained ResNet18 backbone with Mona adapters.
+# Key advantages:
+# 1. ImageNet pre-training provides strong initial features
+# 2. Mona adapters efficiently adapt pretrained features to detection task
+# 3. gamma/gammax gating ensures stable fine-tuning (starts as identity mapping)
+#
+# TorchVision ResNet18 structure (after unwrap, truncate=2):
+#   conv1, bn1, relu, maxpool -> stride 4
+#   layer1 -> 64ch, stride 4
+#   layer2 -> 128ch, stride 8 (P3)
+#   layer3 -> 256ch, stride 16 (P4)
+#   layer4 -> 512ch, stride 32 (P5)
+#
+# split=True returns: [input, conv1_out, bn1_out, relu_out, maxpool_out, layer1_out, layer2_out, layer3_out, layer4_out]
+# We use Index to select: layer2_out(idx=6), layer3_out(idx=7), layer4_out(idx=8)
+
+# Parameters
+nc: 20  # number of classes (will be overridden by dataset nc)
+depth_multiple: 1.0
+width_multiple: 1.0
+
+backbone:
+  # TorchVision ResNet18 with ImageNet pretrained weights
+  # Args: [model_name, weights, unwrap, truncate, split]
+  # weights="DEFAULT" means ImageNet-1K pretrained
+  - [-1, 1, TorchVision, [512, resnet18, DEFAULT, True, 2, True]]  # 0: backbone with split outputs
+
+  # Extract P3 (layer2 output, 128ch, stride 8)
+  - [0, 1, Index, [128, 6]]             # 1: select layer2 output
+  - [-1, 1, Mona2dBN, [128, 64]]        # 2: Mona adapter for P3
+
+  # Extract P4 (layer3 output, 256ch, stride 16)
+  - [0, 1, Index, [256, 7]]             # 3: select layer3 output
+  - [-1, 1, Mona2dBN, [256, 64]]        # 4: Mona adapter for P4
+
+  # Extract P5 (layer4 output, 512ch, stride 32)
+  - [0, 1, Index, [512, 8]]             # 5: select layer4 output
+  - [-1, 1, Mona2dBN, [512, 64]]        # 6: Mona adapter for P5
+
+head:
+  # Project + intra-scale transformer encoder on P5
+  - [-1, 1, Conv, [256, 1, 1, None, 1, 1, False]]  # 7 input_proj.2 (from Mona@P5 = 6)
+  - [-1, 1, AIFI, [1024, 8]]                        # 8 encoder (FFN=1024, nhead=8)
+  - [-1, 1, Conv, [256, 1, 1]]                      # 9, Y5
+
+  # Top-down FPN
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [4, 1, Conv, [256, 1, 1, None, 1, 1, False]]   # 11 input_proj.1 (from Mona@P4 = 4)
+  - [[-2, -1], 1, Concat, [1]]
+  - [-1, 3, RepC3, [256, 0.5]]                      # 13 fpn_blocks.0 (expansion=0.5)
+  - [-1, 1, Conv, [256, 1, 1]]                      # 14, Y4
+
+  - [-1, 1, nn.Upsample, [None, 2, "nearest"]]
+  - [2, 1, Conv, [256, 1, 1, None, 1, 1, False]]   # 16 input_proj.0 (from Mona@P3 = 2)
+  - [[-2, -1], 1, Concat, [1]]
+  - [-1, 3, RepC3, [256, 0.5]]                      # 18 X3 (P3)
+
+  # Bottom-up PAN
+  - [-1, 1, Conv, [256, 3, 2]]                      # 19 downsample_convs.0
+  - [[-1, 14], 1, Concat, [1]]
+  - [-1, 3, RepC3, [256, 0.5]]                      # 21 pan_blocks.0
+
+  - [-1, 1, Conv, [256, 3, 2]]                      # 22 downsample_convs.1
+  - [[-1, 9], 1, Concat, [1]]
+  - [-1, 3, RepC3, [256, 0.5]]                      # 24 pan_blocks.1
+
+  # Decoder with Multi-Noise DN
+  - [[18, 21, 24], 1, RTDETRDecoderMultiNoiseDN, [nc]]   # Detect(P3, P4, P5)
